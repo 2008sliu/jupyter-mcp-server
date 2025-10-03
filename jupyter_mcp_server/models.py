@@ -23,7 +23,7 @@ class CellInfo(BaseModel):
 
     index: int
     type: Literal["unknown", "code", "markdown"]
-    source: list[str]
+    source: str  # Changed from list[str] to str
     outputs: Optional[list[Union[str, ImageContent]]]
 
     @classmethod
@@ -37,6 +37,16 @@ class CellInfo(BaseModel):
                 outputs = safe_extract_outputs(outputs)
             except Exception as e:
                 outputs = [f"[Error reading outputs: {str(e)}]"]
+
+        # Convert source from character array to string
+        raw_source = cell.get("source", "")
+        if isinstance(raw_source, list):
+            # CRDT Y-document returns character array, join it
+            source = ''.join(raw_source)
+        else:
+            # Traditional format or string, use as-is
+            source = str(raw_source)
+
         return cls(
-            index=cell_index, type=type, source=cell.get("source", ""), outputs=outputs
+            index=cell_index, type=type, source=source, outputs=outputs
         )
