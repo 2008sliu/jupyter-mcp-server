@@ -87,14 +87,14 @@ def extract_output(output: Union[dict, Any]) -> Union[str, ImageContent]:
                     return ImageContent(type="image", data=data["image/png"], mimeType="image/png")
                 except Exception:
                     # Fallback to text placeholder on error
-                    return "[Image Output (PNG) - Error processing image]"
+                    return "[PNG_IMAGE_OUTPUT - Error processing image]"
             else:
                 # Save image to file and return path
                 try:
                     image_path = save_image_to_file(data["image/png"])
-                    return f"[Image Output (PNG) saved to {image_path}]"
+                    return f"[PNG_IMAGE_OUTPUT saved to {image_path}]"
                 except Exception as e:
-                    return f"[Image Output (PNG) - Error saving image: {e}]"
+                    return f"[PNG_IMAGE_OUTPUT - Error saving image: {e}]"
         if "text/plain" in data:
             plain_text = data["text/plain"]
             if hasattr(plain_text, 'source'):
