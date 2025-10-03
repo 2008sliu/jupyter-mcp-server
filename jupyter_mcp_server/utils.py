@@ -3,9 +3,42 @@
 # BSD 3-Clause License
 
 import re
+import base64
+import hashlib
+from pathlib import Path
 from typing import Any, Union
 from mcp.types import ImageContent
 from .config_env import ALLOW_IMG_OUTPUT
+
+
+def save_image_to_file(base64_data: str) -> str:
+    """
+    Save base64-encoded image to ./.jupyter/images directory.
+
+    Args:
+        base64_data: Base64-encoded PNG image data
+
+    Returns:
+        Full path to the saved image file
+    """
+    # Decode base64 to bytes for MD5 calculation
+    image_bytes = base64.b64decode(base64_data)
+
+    # Calculate MD5 hash of the image bytes
+    md5_hash = hashlib.md5(image_bytes).hexdigest()
+
+    # Create images directory if it doesn't exist
+    images_dir = Path("./.jupyter/images")
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create filename from MD5 hash
+    image_path = images_dir / f"{md5_hash}.png"
+
+    # Write image bytes to file
+    image_path.write_bytes(image_bytes)
+
+    # Return absolute path
+    return str(image_path.resolve())
 
 
 def extract_output(output: Union[dict, Any]) -> Union[str, ImageContent]:
@@ -56,7 +89,12 @@ def extract_output(output: Union[dict, Any]) -> Union[str, ImageContent]:
                     # Fallback to text placeholder on error
                     return "[Image Output (PNG) - Error processing image]"
             else:
-                return "[Image Output (PNG) - Image display disabled]"
+                # Save image to file and return path
+                try:
+                    image_path = save_image_to_file(data["image/png"])
+                    return f"[Image Output (PNG) saved to {image_path}]"
+                except Exception as e:
+                    return f"[Image Output (PNG) - Error saving image: {e}]"
         if "text/plain" in data:
             plain_text = data["text/plain"]
             if hasattr(plain_text, 'source'):
