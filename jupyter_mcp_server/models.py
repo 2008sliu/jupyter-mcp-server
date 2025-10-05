@@ -30,8 +30,8 @@ class CellInfo(BaseModel):
     def from_cell(cls, cell_index: int, cell: dict):
         """Extract cell info (create a CellInfo object) from an index and a Notebook cell"""
         outputs = None
-        type = cell.get("cell_type", "unknown")
-        if type == "code":
+        cell_type = cell.get("cell_type", "unknown")
+        if cell_type == "code":
             try:
                 outputs = cell.get("outputs", [])
                 outputs = safe_extract_outputs(outputs)
@@ -48,5 +48,5 @@ class CellInfo(BaseModel):
             source = str(raw_source)
 
         return cls(
-            index=cell_index, type=type, source=source, outputs=outputs
+            index=cell_index, type=cell_type, source=source, outputs=outputs
         )

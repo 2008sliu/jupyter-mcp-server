@@ -64,9 +64,9 @@ def extract_output(output: Union[dict, Any]) -> Union[str, ImageContent]:
     # Handle lists (common in error tracebacks)
     if isinstance(output, list):
         return '\n'.join(extract_output(item) for item in output)
-    
-    # Handle traditional dictionary format
-    if not isinstance(output, dict):
+
+    # Handle traditional dictionary format and dict-like CRDT objects (pycrdt._map.Map)
+    if not hasattr(output, "get"):
         return strip_ansi_codes(str(output))
     
     output_type = output.get("output_type")
@@ -132,18 +132,18 @@ def strip_ansi_codes(text: str) -> str:
 def safe_extract_outputs(outputs: Any) -> list[Union[str, ImageContent]]:
     """
     Safely extract all outputs from a cell, handling CRDT structures.
-    
+
     Args:
         outputs: Cell outputs (could be CRDT YArray or traditional list)
-        
+
     Returns:
         list[Union[str, ImageContent]]: List of outputs (strings or image content)
     """
     if not outputs:
         return []
-    
+
     result = []
-    
+
     # Handle CRDT YArray
     if hasattr(outputs, '__iter__') and not isinstance(outputs, (str, dict)):
         try:
