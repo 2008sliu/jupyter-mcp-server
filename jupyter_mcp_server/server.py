@@ -1,48 +1,65 @@
-# Copyright (c) 2023-2024 Datalayer, Inc.
+# Copyright (c) 2024- Datalayer, Inc.
 #
 # BSD 3-Clause License
 
-import asyncio
-import difflib
-import logging
-import time
-from typing import Union, Optional
-from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+"""
+Jupyter MCP Server Layer
+"""
 
-import click
-import httpx
-import uvicorn
+from typing import Annotated, Literal, Optional
+from pydantic import Field
 from fastapi import Request
 from jupyter_kernel_client import KernelClient
-from jupyter_nbmodel_client import (
-    NbModelClient,
-    get_notebook_websocket_url,
-)
-from jupyter_server_api import (
-    JupyterServerClient,
-    NotFoundError
-)
+
 from mcp.server import FastMCP
+from mcp.types import ImageContent, ToolAnnotations
+from starlette.middleware.cors import CORSMiddleware
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
-from starlette.middleware.cors import CORSMiddleware
 
-from jupyter_mcp_server.models import DocumentRuntime, CellInfo
-from jupyter_mcp_server.utils import extract_output, safe_extract_outputs, format_cell_list, get_surrounding_cells_info
+from jupyter_mcp_server.log import logger
+from jupyter_mcp_server.models import DocumentRuntime
+from jupyter_mcp_server.utils import (
+    safe_extract_outputs, 
+    create_kernel,
+    start_kernel,
+    ensure_kernel_alive,
+    wait_for_kernel_idle,
+    safe_notebook_operation
+)
 from jupyter_mcp_server.config import get_config, set_config
 from jupyter_mcp_server.notebook_manager import NotebookManager
-from typing import Literal, Union
-from mcp.types import ImageContent
+from jupyter_mcp_server.server_context import ServerContext
+from jupyter_mcp_server.enroll import auto_enroll_document
+from jupyter_mcp_server.tools import (
+    # Tool infrastructure
+    ServerMode,
+    # Notebook Management
+    ListNotebooksTool,
+    UseNotebookTool,
+    RestartNotebookTool,
+    UnuseNotebookTool,
+    # Cell Reading
+    ReadNotebookTool,
+    ReadCellTool,
+    # Cell Writing
+    InsertCellTool,
+    OverwriteCellSourceTool,
+    DeleteCellTool,
+    # Cell Execution
+    ExecuteCellTool,
+    # Other Tools
+    ExecuteCodeTool,
+    ListFilesTool,
+    ListKernelsTool,
+    ConnectJupyterTool,
+    # MCP Prompt
+    JupyterCitePrompt,
+)
 
 
 ###############################################################################
-
-
-logger = logging.getLogger(__name__)
-
-
-###############################################################################
+# Globals.
 
 class FastMCPWithCORS(FastMCP):
     def streamable_http_app(self) -> Starlette:
@@ -59,222 +76,36 @@ class FastMCPWithCORS(FastMCP):
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
-        )        
+        )
         return app
-    
-    def sse_app(self, mount_path: str | None = None) -> Starlette:
-        """Return SSE server app with CORS middleware"""
-        # Get the original Starlette app
-        app = super().sse_app(mount_path)
-        # Add CORS middleware
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],  # In production, should set specific domains
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )        
-        return app
-
-
-###############################################################################
-
 
 mcp = FastMCPWithCORS(name="Jupyter MCP Server", json_response=False, stateless_http=True)
-
-# Initialize the unified notebook manager
 notebook_manager = NotebookManager()
-
-
-###############################################################################
-
-
-def __create_kernel() -> KernelClient:
-    """Create a new kernel instance using current configuration."""
-    config = get_config()
-    try:
-        # Initialize the kernel client with the provided parameters.
-        kernel = KernelClient(
-            server_url=config.runtime_url, 
-            token=config.runtime_token, 
-            kernel_id=config.runtime_id
-        )
-        kernel.start()
-        logger.info("Kernel created and started successfully")
-        return kernel
-    except Exception as e:
-        logger.error(f"Failed to create kernel: {e}")
-        raise
+server_context = ServerContext.get_instance()
 
 def __start_kernel():
     """Start the Jupyter kernel with error handling (for backward compatibility)."""
-    try:
-        # Remove existing default notebook if any
-        if "default" in notebook_manager:
-            notebook_manager.remove_notebook("default")
-        
-        # Create and set up new kernel
-        kernel = __create_kernel()
-        notebook_manager.add_notebook("default", kernel)
-        logger.info("Default notebook kernel started successfully")
-    except Exception as e:
-        logger.error(f"Failed to start kernel: {e}")
-        raise
+    config = get_config()
+    start_kernel(notebook_manager, config, logger)
+
+async def __auto_enroll_document():
+    """Wrapper for auto_enroll_document that uses server context."""
+    await auto_enroll_document(
+        config=get_config(),
+        notebook_manager=notebook_manager,
+        use_notebook_tool=UseNotebookTool(),
+        server_context=server_context,
+    )
 
 
 def __ensure_kernel_alive() -> KernelClient:
     """Ensure kernel is running, restart if needed."""
+    def __create_kernel() -> KernelClient:
+        """Create a new kernel instance using current configuration."""
+        config = get_config()
+        return create_kernel(config, logger)
     current_notebook = notebook_manager.get_current_notebook() or "default"
-    return notebook_manager.ensure_kernel_alive(current_notebook, __create_kernel)
-
-
-async def __execute_cell_with_timeout(notebook, cell_index, kernel, timeout_seconds=300):
-    """Execute a cell with timeout and real-time output sync."""
-    start_time = time.time()
-    
-    def _execute_sync():
-        return notebook.execute_cell(cell_index, kernel)
-    
-    executor = ThreadPoolExecutor(max_workers=1)
-    try:
-        future = executor.submit(_execute_sync)
-        
-        while not future.done():
-            elapsed = time.time() - start_time
-            if elapsed > timeout_seconds:
-                future.cancel()
-                raise asyncio.TimeoutError(f"Cell execution timed out after {timeout_seconds} seconds")
-            
-            await asyncio.sleep(2)
-            try:
-                # Try to force document sync using the correct method
-                ydoc = notebook._doc
-                if hasattr(ydoc, 'flush') and callable(ydoc.flush):
-                    ydoc.flush()  # Flush pending changes
-                elif hasattr(notebook, '_websocket') and notebook._websocket:
-                    # Force a small update to trigger sync
-                    pass  # The websocket should auto-sync
-                
-                if cell_index < len(ydoc._ycells):
-                    outputs = ydoc._ycells[cell_index].get("outputs", [])
-                    if outputs:
-                        logger.info(f"Cell {cell_index} executing... ({elapsed:.1f}s) - {len(outputs)} outputs so far")
-            except Exception as e:
-                logger.debug(f"Sync attempt failed: {e}")
-                pass
-        
-        result = future.result()
-        return result
-        
-    finally:
-        executor.shutdown(wait=False)
-
-
-# Alternative approach: Create a custom execution function that forces updates
-async def __execute_cell_with_forced_sync(notebook, cell_index, kernel, timeout_seconds=300):
-    """Execute cell with forced real-time synchronization."""
-    start_time = time.time()
-    
-    # Start execution
-    execution_future = asyncio.create_task(
-        asyncio.to_thread(notebook.execute_cell, cell_index, kernel)
-    )
-    
-    last_output_count = 0
-    
-    while not execution_future.done():
-        elapsed = time.time() - start_time
-        
-        if elapsed > timeout_seconds:
-            execution_future.cancel()
-            try:
-                if hasattr(kernel, 'interrupt'):
-                    kernel.interrupt()
-            except Exception:
-                pass
-            raise asyncio.TimeoutError(f"Cell execution timed out after {timeout_seconds} seconds")
-        
-        # Check for new outputs and try to trigger sync
-        try:
-            ydoc = notebook._doc
-            current_outputs = ydoc._ycells[cell_index].get("outputs", [])
-            
-            if len(current_outputs) > last_output_count:
-                last_output_count = len(current_outputs)
-                logger.info(f"Cell {cell_index} progress: {len(current_outputs)} outputs after {elapsed:.1f}s")
-                
-                # Try different sync methods
-                try:
-                    # Method 1: Force Y-doc update
-                    if hasattr(ydoc, 'observe') and hasattr(ydoc, 'unobserve'):
-                        # Trigger observers by making a tiny change
-                        pass
-                        
-                    # Method 2: Force websocket message
-                    if hasattr(notebook, '_websocket') and notebook._websocket:
-                        # The websocket should automatically sync on changes
-                        pass
-                        
-                except Exception as sync_error:
-                    logger.debug(f"Sync method failed: {sync_error}")
-                    
-        except Exception as e:
-            logger.debug(f"Output check failed: {e}")
-        
-        await asyncio.sleep(1)  # Check every second
-    
-    # Get final result
-    try:
-        await execution_future
-    except asyncio.CancelledError:
-        pass
-    
-    return None
-
-
-def __is_kernel_busy(kernel):
-    """Check if kernel is currently executing something."""
-    try:
-        # This is a simple check - you might need to adapt based on your kernel client
-        if hasattr(kernel, '_client') and hasattr(kernel._client, 'is_alive'):
-            return kernel._client.is_alive()
-        return False
-    except Exception:
-        return False
-
-
-async def __wait_for_kernel_idle(kernel, max_wait_seconds=60):
-    """Wait for kernel to become idle before proceeding."""
-    start_time = time.time()
-    while __is_kernel_busy(kernel):
-        elapsed = time.time() - start_time
-        if elapsed > max_wait_seconds:
-            logger.warning(f"Kernel still busy after {max_wait_seconds}s, proceeding anyway")
-            break
-        logger.info(f"Waiting for kernel to become idle... ({elapsed:.1f}s)")
-        await asyncio.sleep(1)
-
-
-async def __safe_notebook_operation(operation_func, max_retries=3):
-    """Safely execute notebook operations with connection recovery."""
-    for attempt in range(max_retries):
-        try:
-            return await operation_func()
-        except Exception as e:
-            error_msg = str(e).lower()
-            if any(err in error_msg for err in ["websocketclosederror", "connection is already closed", "connection closed"]):
-                if attempt < max_retries - 1:
-                    logger.warning(f"Connection lost, retrying... (attempt {attempt + 1}/{max_retries})")
-                    await asyncio.sleep(1 + attempt)  # Increasing delay
-                    continue
-                else:
-                    logger.error(f"Failed after {max_retries} attempts: {e}")
-                    raise Exception(f"Connection failed after {max_retries} retries: {e}")
-            else:
-                # Non-connection error, don't retry
-                raise e
-    
-    raise Exception("Unexpected error in retry logic")
+    return ensure_kernel_alive(notebook_manager, current_notebook, __create_kernel)
 
 
 ###############################################################################
@@ -286,7 +117,14 @@ async def connect(request: Request):
     """Connect to a document and a runtime from the Jupyter MCP server."""
 
     data = await request.json()
-    logger.info("Connecting to document_runtime:", data)
+    
+    # Log the received data for diagnostics
+    # Note: set_config() will automatically normalize string "None" values
+    logger.info(
+        f"Connect endpoint received - runtime_url: {repr(data.get('runtime_url'))}, "
+        f"document_url: {repr(data.get('document_url'))}, "
+        f"provider: {data.get('provider')}"
+    )
 
     document_runtime = DocumentRuntime(**data)
 
@@ -298,6 +136,7 @@ async def connect(request: Request):
             logger.warning(f"Error stopping existing notebook during connect: {e}")
 
     # Update configuration with new values
+    # String "None" values will be automatically normalized by set_config()
     set_config(
         provider=document_runtime.provider,
         runtime_url=document_runtime.runtime_url,
@@ -305,8 +144,12 @@ async def connect(request: Request):
         runtime_token=document_runtime.runtime_token,
         document_url=document_runtime.document_url,
         document_id=document_runtime.document_id,
-        document_token=document_runtime.document_token
+        document_token=document_runtime.document_token,
+        allowed_jupyter_tools=document_runtime.allowed_jupyter_tools or "notebook_run-all-cells,notebook_get-selected-cell"
     )
+    
+    # Reset ServerContext to pick up new configuration
+    ServerContext.reset()
 
     try:
         __start_kernel()
@@ -357,935 +200,656 @@ async def health_check(request: Request):
 ###############################################################################
 
 ###############################################################################
+# Server Management Tools.
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="List Files",
+        readOnlyHint=True,
+    ),
+)
+async def list_files(
+    path: Annotated[str, Field(description="The starting path to list from (empty string means root directory)")] = "",
+    # Maximum depth to recurse into subdirectories, Set Max to 3 to avoid infinite recursion.
+    max_depth: Annotated[int, Field(description="Maximum depth to recurse into subdirectories", ge=0, le=3)] = 1,
+    start_index: Annotated[int, Field(description="Starting index for pagination (0-based)", ge=0)] = 0,
+    limit: Annotated[int, Field(description="Maximum number of items to return (0 means no limit)", ge=0)] = 25,
+    pattern: Annotated[str, Field(description="Glob pattern to filter file paths")] = "",
+) -> Annotated[str, Field(description="Tab-separated table with columns: Path, Type, Size, Last_Modified. Includes pagination info header.")]:
+    """
+    List all files and directories recursively in the Jupyter server's file system.
+    Used to explore the file system structure of the Jupyter server or to find specific files or directories.
+    """
+    return await safe_notebook_operation(
+        lambda: ListFilesTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            path=path,
+            max_depth=max_depth,
+            start_index=start_index,
+            limit=limit,
+            pattern=pattern if pattern else None,
+        )
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="List Kernels",
+        readOnlyHint=True,
+    ),
+)
+async def list_kernels() -> Annotated[str, Field(description="Tab-separated table with columns: ID, Name, Display_Name, Language, State, Connections, Last_Activity, Environment")]:
+    """List all available kernels in the Jupyter server.
+    
+    This tool shows all running and available kernel sessions on the Jupyter server,
+    including their IDs, names, states, connection information, and kernel specifications.
+    Useful for monitoring kernel resources and identifying specific kernels for connection.
+    """
+    return await safe_notebook_operation(
+        lambda: ListKernelsTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            kernel_manager=server_context.kernel_manager,
+            kernel_spec_manager=server_context.kernel_spec_manager,
+        )
+    )
+
+###############################################################################
 # Multi-Notebook Management Tools.
 
 
-@mcp.tool()
-async def connect_notebook(
-    notebook_name: str,
-    notebook_path: str,
-    mode: Literal["connect", "create"] = "connect",
-    kernel_id: Optional[str] = None,
-) -> str:
-    """Connect to a notebook file or create a new one.
-    
-    Args:
-        notebook_name: Unique identifier for the notebook
-        notebook_path: Path to the notebook file, relative to the Jupyter server root (e.g. "./notebook.ipynb")
-        mode: "connect" to connect to existing, "create" to create new
-        kernel_id: Specific kernel ID to use (optional, will create new if not provided)
-        
-    Returns:
-        str: Success message with notebook information
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Use Notebook",
+        destructiveHint=True,
+    ),
+)
+async def use_notebook(
+    notebook_name: Annotated[str, Field(description="Unique identifier for the notebook")],
+    notebook_path: Annotated[str, Field(description="Path to the notebook file, relative to the Jupyter server root (e.g. 'notebook.ipynb')")],
+    mode: Annotated[Literal["connect", "create"], Field(description="Notebook operation mode: 'connect' to connect to existing and activate it, 'create' to create new and activate it")] = "connect",
+    kernel_id: Annotated[str, Field(description="Specific kernel ID to use (will create new if skipped)")] = None,
+) -> Annotated[str, Field(description="Success message with notebook information")]:
+    """Use a notebook and activate it for following cell operations.
+    All cell operations will be performed on the currently activated notebook.
+    Activate new notebook will deactivate the previously activated notebook.
+    Reactivate previously activated notebook using same notebook_name and notebook_path.
     """
-    if notebook_name in notebook_manager:
-        return f"Notebook '{notebook_name}' is already connected. Use disconnect_notebook first if you want to reconnect."
-    
     config = get_config()
-    server_client = JupyterServerClient(base_url=config.runtime_url, token=config.runtime_token)
-
-    # Check the Jupyter server
-    try:
-        server_client.get_status()
-    except Exception as e:
-        return f"Failed to connect the Jupyter server: {e}"
-
-    # Check the path on Jupyter server
-    path = Path(notebook_path)
-    try:
-        # For relative paths starting with just filename, assume current directory
-        parent_path = str(path.parent) if str(path.parent) != "." else ""
-        
-        if parent_path:
-            dir_contents = server_client.contents.list_directory(parent_path)
-        else:
-            # Check in the root directory of Jupyter server
-            dir_contents = server_client.contents.list_directory("")
-            
-        if mode == "connect":
-            file_exists = any(file.name == path.name for file in dir_contents)
-            if not file_exists:
-                return f"'{notebook_path}' not found in jupyter server, please check the notebook already exists."
-    except NotFoundError:
-        parent_dir = str(path.parent) if str(path.parent) != "." else "root directory"
-        return f"'{parent_dir}' not found in jupyter server, please check the directory path already exists."
-    except Exception as e:
-        return f"Failed to check the path '{notebook_path}': {e}"
-
-    # Check the kernel
-    if kernel_id:
-        kernels = server_client.kernels.list_kernels()
-        kernel_exists = any(kernel.id == kernel_id for kernel in kernels)
-        if not kernel_exists:
-            return f"Kernel '{kernel_id}' not found in jupyter server, please check the kernel is already exists."
-    
-    # Create notebook
-    if mode == "create":
-        server_client.contents.create_notebook(notebook_path)
-    
-    # Create kernel client
-    kernel = KernelClient(
-            server_url=config.runtime_url,
-            token=config.runtime_token,
-            kernel_id=kernel_id
+    return await safe_notebook_operation(
+        lambda: UseNotebookTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            notebook_name=notebook_name,
+            notebook_path=notebook_path,
+            use_mode=mode,
+            kernel_id=kernel_id,
+            ensure_kernel_alive_fn=__ensure_kernel_alive,
+            contents_manager=server_context.contents_manager,
+            kernel_manager=server_context.kernel_manager,
+            session_manager=server_context.session_manager,
+            notebook_manager=notebook_manager,
+            runtime_url=config.runtime_url if config.runtime_url != "local" else None,
+            runtime_token=config.runtime_token,
         )
-        
-    kernel.start()
-        
-    # Add notebook to manager
-    notebook_manager.add_notebook(
-        notebook_name,
-        kernel,
-        server_url=config.runtime_url,
-        token=config.runtime_token,
-        path=notebook_path
     )
-    
-    return f"Successfully {'created and ' if mode == 'create' else ''}connected to notebook '{notebook_name}' at path '{notebook_path}'."
 
 
-@mcp.tool()
-async def list_notebook() -> str:
-    """List all currently connected notebooks with their information.
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="List Notebooks",
+        readOnlyHint=True,
+    ),
+)
+async def list_notebooks() -> Annotated[str, Field(description="TSV formatted table with notebook information")]:
+    """List all notebooks that have been used via use_notebook tool"""
+    return await ListNotebooksTool().execute(
+        mode=server_context.mode,
+        notebook_manager=notebook_manager,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Restart Notebook",
+        destructiveHint=True,
+    ),
+)
+async def restart_notebook(
+    notebook_name: Annotated[str, Field(description="Notebook identifier to restart")],
+) -> Annotated[str, Field(description="Success message")]:
+    """Restart the kernel for a specific notebook."""
+    return await RestartNotebookTool().execute(
+        mode=server_context.mode,
+        notebook_name=notebook_name,
+        notebook_manager=notebook_manager,
+        kernel_manager=server_context.kernel_manager,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Unuse Notebook",
+        destructiveHint=True,
+    ),
+)
+async def unuse_notebook(
+    notebook_name: Annotated[str, Field(description="Notebook identifier to disconnect")],
+) -> Annotated[str, Field(description="Success message")]:
+    """Unuse from a specific notebook and release its resources."""
+    return await UnuseNotebookTool().execute(
+        mode=server_context.mode,
+        notebook_name=notebook_name,
+        notebook_manager=notebook_manager,
+        kernel_manager=server_context.kernel_manager,
+    )
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Read Notebook",
+        readOnlyHint=True,
+    ),
+)
+async def read_notebook(
+    notebook_name: Annotated[str, Field(description="Notebook identifier to read")],
+    response_format: Annotated[Literal["brief", "detailed"], Field(description="Response format: 'brief' will return first line and lines number, 'detailed' will return full cell source")] = "brief",
+    start_index: Annotated[int, Field(description="Starting index for pagination (0-based)", ge=0)] = 0,
+    limit: Annotated[int, Field(description="Maximum number of items to return (0 means no limit)", ge=0)] = 20
+) -> Annotated[str, Field(description="Notebook content in the requested format")]:
+    """Read a notebook and return index, source content, type, execution count of each cell.
     
-    Returns:
-        str: TSV formatted table with notebook information
+    Using brief format to get a quick overview of the notebook structure and it's useful for locating specific cells for operations like delete or insert.
+    Using detailed format to get detailed information of the notebook and it's useful for debugging and analysis.
+
+    It is recommended to use brief format with larger limit to get a overview of the notebook structure, 
+    then use detailed format with exact index and limit to get the detailed information of some specific cells.
     """
-    notebooks_info = notebook_manager.list_all_notebooks()
-    
-    if not notebooks_info:
-        return "No notebooks are currently connected."
-    
-    # Create TSV formatted output
-    lines = ["Name\tPath\tStatus\tCurrent"]
-    lines.append("-" * 80)
-    
-    for name, info in notebooks_info.items():
-        current_marker = "✓" if info["is_current"] else ""
-        lines.append(f"{name}\t{info['path']}\t{info['kernel_status']}\t{current_marker}")
-    
-    return "\n".join(lines)
-
-
-@mcp.tool()
-async def restart_notebook(notebook_name: str) -> str:
-    """Restart the kernel for a specific notebook.
-    
-    Args:
-        notebook_name: Notebook identifier to restart
-        
-    Returns:
-        str: Success message
-    """
-    if notebook_name not in notebook_manager:
-        return f"Notebook '{notebook_name}' is not connected."
-    
-    success = notebook_manager.restart_notebook(notebook_name)
-    
-    if success:
-        return f"Notebook '{notebook_name}' kernel restarted successfully. Memory state and imported packages have been cleared."
-    else:
-        return f"Failed to restart notebook '{notebook_name}'. The kernel may not support restart operation."
-
-
-@mcp.tool()
-async def disconnect_notebook(notebook_name: str) -> str:
-    """Disconnect from a specific notebook and release its resources.
-    
-    Args:
-        notebook_name: Notebook identifier to disconnect
-        
-    Returns:
-        str: Success message
-    """
-    if notebook_name not in notebook_manager:
-        return f"Notebook '{notebook_name}' is not connected."
-    
-    # Get info about which notebook was current
-    current_notebook = notebook_manager.get_current_notebook()
-    was_current = current_notebook == notebook_name
-    
-    success = notebook_manager.remove_notebook(notebook_name)
-    
-    if success:
-        message = f"Notebook '{notebook_name}' disconnected successfully."
-        
-        if was_current:
-            new_current = notebook_manager.get_current_notebook()
-            if new_current:
-                message += f" Current notebook switched to '{new_current}'."
-            else:
-                message += " No notebooks remaining."
-        
-        return message
-    else:
-        return f"Notebook '{notebook_name}' was not found."
-
-
-@mcp.tool()
-async def switch_notebook(notebook_name: str) -> str:
-    """Switch the currently active notebook.
-    
-    Args:
-        notebook_name: Notebook identifier to switch to
-        
-    Returns:
-        str: Success message with new active notebook information
-    """
-    if notebook_name not in notebook_manager:
-        available_notebooks = list(notebook_manager.list_all_notebooks().keys())
-        if available_notebooks:
-            return f"Notebook '{notebook_name}' is not connected. Available notebooks: {', '.join(available_notebooks)}"
-        else:
-            return f"Notebook '{notebook_name}' is not connected and no notebooks are available."
-    
-    success = notebook_manager.set_current_notebook(notebook_name)
-    
-    if success:
-        notebooks_info = notebook_manager.list_all_notebooks()
-        notebook_info = notebooks_info[notebook_name]
-        
-        return f"Successfully switched to notebook '{notebook_name}'. Path: '{notebook_info['path']}', Status: {notebook_info['kernel_status']}. All subsequent cell operations will use this notebook."
-    else:
-        return f"Failed to switch to notebook '{notebook_name}'."
+    return await safe_notebook_operation(
+        lambda: ReadNotebookTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            notebook_manager=notebook_manager,
+            notebook_name=notebook_name,
+            response_format=response_format,
+            start_index=start_index,
+            limit=limit,
+        )
+    )
 
 ###############################################################################
 # Cell Tools.
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Insert Cell",
+        destructiveHint=True,
+    ),
+)
 async def insert_cell(
-    cell_index: int,
-    cell_type: Literal["code", "markdown"],
-    cell_source: str,
-) -> str:
-    """Insert a cell to specified position.
+    cell_index: Annotated[int, Field(description="Target index for insertion (0-based), use -1 to append at end", ge=-1)],
+    cell_type: Annotated[Literal["code", "markdown"], Field(description="Type of cell to insert")],
+    cell_source: Annotated[str, Field(description="Source content for the cell")],
+) -> Annotated[str, Field(description="Success message and the structure of its surrounding cells")]:
+    """Insert a cell to specified position from the currently activated notebook."""
+    return await safe_notebook_operation(
+        lambda: InsertCellTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            kernel_manager=server_context.kernel_manager,
+            notebook_manager=notebook_manager,
+            cell_index=cell_index,
+            cell_source=cell_source,
+            cell_type=cell_type,
+        )
+    )
 
-    Args:
-        cell_index: target index for insertion (0-based). Use -1 to append at end.
-        cell_type: Type of cell to insert ("code" or "markdown")
-        cell_source: Source content for the cell
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Overwrite Cell Source",
+        destructiveHint=True,
+    ),
+)
+async def overwrite_cell_source(
+    cell_index: Annotated[int, Field(description="Index of the cell to overwrite (0-based)", ge=0)],
+    cell_source: Annotated[str, Field(description="New complete cell source")],
+) -> Annotated[str, Field(description="Success message with diff showing changes made")]:
+    """Overwrite the source of a specific cell from the currently activated notebook.
+    It will return a diff style comparison (e.g. `+` for new lines, `-` for deleted lines) of the cell's content"""
+    return await safe_notebook_operation(
+        lambda: OverwriteCellSourceTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            kernel_manager=server_context.kernel_manager,
+            notebook_manager=notebook_manager,
+            cell_index=cell_index,
+            cell_source=cell_source,
+        )
+    )
 
-    Returns:
-        str: Success message and the structure of its surrounding cells (up to 5 cells above and 5 cells below)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Execute Cell",
+        destructiveHint=True,
+    ),
+)
+async def execute_cell(
+    cell_index: Annotated[int, Field(description="Index of the cell to execute (0-based)", ge=0)],
+    timeout: Annotated[int, Field(description="Maximum seconds to wait for execution")] = 90,
+    stream: Annotated[bool, Field(description="Enable streaming progress (including time indicator) updates for long-running cells")] = False,
+    progress_interval: Annotated[int, Field(description="Seconds between progress updates when stream=True")] = 5,
+) -> Annotated[list[str | ImageContent], Field(description="List of outputs from the executed cell")]:
+    """Execute a cell from the currently activated notebook with timeout and return it's outputs"""
+    return await safe_notebook_operation(
+        lambda: ExecuteCellTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            kernel_manager=server_context.kernel_manager,
+            notebook_manager=notebook_manager,
+            cell_index=cell_index,
+            timeout_seconds=timeout,
+            stream=stream,
+            progress_interval=progress_interval,
+            ensure_kernel_alive_fn=__ensure_kernel_alive
+        ),
+        max_retries=1
+    )
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Insert and Execute Code Cell",
+        destructiveHint=True,
+    ),
+)
+async def insert_execute_code_cell(
+    cell_index: Annotated[int, Field(description="Index of the cell to insert and execute (0-based)", ge=-1)],
+    cell_source: Annotated[str, Field(description="Code source for the cell")],
+    timeout: Annotated[int, Field(description="Maximum seconds to wait for execution")] = 90,
+) -> Annotated[list[str | ImageContent], Field(description="List of outputs from the executed cell")]:
+    """Insert a cell at specified index from the currently activated notebook and then execute it with timeout and return it's outputs
+    It is a shortcut tool for insert_cell and execute_cell tools, recommended to use if you want to insert a cell and execute it at the same time"""
+    await safe_notebook_operation(
+        lambda: InsertCellTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            kernel_manager=server_context.kernel_manager,
+            notebook_manager=notebook_manager,
+            cell_index=cell_index,
+            cell_source=cell_source,
+            cell_type="code",
+        )
+    )
+
+    return await safe_notebook_operation(
+        lambda: ExecuteCellTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            kernel_manager=server_context.kernel_manager,
+            notebook_manager=notebook_manager,
+            cell_index=cell_index,
+            timeout_seconds=timeout,
+            stream=False,
+            progress_interval=0,
+            ensure_kernel_alive_fn=__ensure_kernel_alive
+        ),
+        max_retries=1
+    )
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Read Cell",
+        readOnlyHint=True,
+    ),
+)
+async def read_cell(
+    cell_index: Annotated[int, Field(description="Index of the cell to read (0-based)", ge=0)],
+    include_outputs: Annotated[bool, Field(description="Include outputs in the response (only for code cells)")] = True,
+) -> Annotated[list[str | ImageContent], Field(description="Cell information including index, type, source, and outputs (for code cells)")]:
+    """Read a specific cell from the currently activated notebook and return it's metadata (index, type, execution count), source and outputs (for code cells)"""
+    return await safe_notebook_operation(
+        lambda: ReadCellTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            notebook_manager=notebook_manager,
+            cell_index=cell_index,
+            include_outputs=include_outputs,
+        )
+    )
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Delete Cell",
+        destructiveHint=True,
+    ),
+)
+async def delete_cell(
+    cell_indices: Annotated[list[int], Field(description="List of cell indices to delete (0-based)",min_items=1)],
+    include_source: Annotated[bool, Field(description="Whether to include the source of deleted cells")] = True,
+) -> Annotated[str, Field(description="Success message with list of deleted cells and their source (if include_source=True)")]:
+    """Delete specific cells from the currently activated notebook and return the cell source of deleted cells (if include_source=True)."""
+    return await safe_notebook_operation(
+        lambda: DeleteCellTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            kernel_manager=server_context.kernel_manager,
+            notebook_manager=notebook_manager,
+            cell_indices=cell_indices,
+            include_source=include_source,
+        )
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Execute Code",
+        destructiveHint=True,
+    ),
+)
+async def execute_code(
+    code: Annotated[str, Field(description="Code to execute (supports magic commands with %, shell commands with !)")],
+    timeout: Annotated[int, Field(description="Execution timeout in seconds",le=60)] = 30,
+) -> Annotated[list[str | ImageContent], Field(description="List of outputs from the executed code")]:
+    """Execute code directly in the kernel (not saved to notebook) on the current activated notebook.
+
+    Recommended to use in following cases:
+    1. Execute Jupyter magic commands(e.g., `%timeit`, `%pip install xxx`)
+    2. Performance profiling and debugging.
+    3. View intermediate variable values(e.g., `print(xxx)`, `df.head()`)
+    4. Temporary calculations and quick tests(e.g., `np.mean(df['xxx'])`)
+    5. Execute Shell commands in Jupyter server(e.g., `!git xxx`)
+
+    Under no circumstances should you use this tool to:
+    1. Import new modules or perform variable assignments that affect subsequent Notebook execution
+    2. Execute dangerous code that may harm the Jupyter server or the user's data without permission
     """
-    async def _insert_cell():
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-            total_cells = len(ydoc._ycells)
-            
-            actual_index = cell_index if cell_index != -1 else total_cells
-                
-            if actual_index < 0 or actual_index > total_cells:
-                raise ValueError(
-                    f"Cell index {cell_index} is out of range. Notebook has {total_cells} cells. Use -1 to append at end."
-                )
-            
-            if cell_type == "code":
-                if actual_index == total_cells:
-                    notebook.add_code_cell(cell_source)
-                else:
-                    notebook.insert_code_cell(actual_index, cell_source)
-            elif cell_type == "markdown":
-                if actual_index == total_cells:
-                    notebook.add_markdown_cell(cell_source)
-                else:
-                    notebook.insert_markdown_cell(actual_index, cell_source)
-            
-            # Get surrounding cells info
-            new_total_cells = len(ydoc._ycells)
-            surrounding_info = get_surrounding_cells_info(notebook, actual_index, new_total_cells)
-            
-            return f"Cell inserted successfully at index {actual_index} ({cell_type})!\n\nCurrent Surrounding Cells:\n{surrounding_info}"
+    # Get kernel_id for JUPYTER_SERVER mode
+    # Let the tool handle getting kernel_id via get_current_notebook_context()
+    kernel_id = None
+    if server_context.mode == ServerMode.JUPYTER_SERVER:
+        current_notebook = notebook_manager.get_current_notebook() or "default"
+        kernel_id = notebook_manager.get_kernel_id(current_notebook)
+        # Note: kernel_id might be None here if notebook not in manager,
+        # but the tool will fall back to config values via get_current_notebook_context()
     
-    return await __safe_notebook_operation(_insert_cell)
+    return await safe_notebook_operation(
+        lambda: ExecuteCodeTool().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            kernel_manager=server_context.kernel_manager,
+            notebook_manager=notebook_manager,
+            code=code,
+            timeout=timeout,
+            kernel_id=kernel_id,
+            ensure_kernel_alive_fn=__ensure_kernel_alive,
+            wait_for_kernel_idle_fn=wait_for_kernel_idle,
+            safe_extract_outputs_fn=safe_extract_outputs,
+        ),
+        max_retries=1
+    )
 
 
-@mcp.tool()
-async def insert_execute_code_cell(cell_index: int, cell_source: str) -> list[Union[str, ImageContent]]:
-    """Insert and execute a code cell in a Jupyter notebook.
-
-    Args:
-        cell_index: Index of the cell to insert (0-based). Use -1 to append at end and execute.
-        cell_source: Code source
-
-    Returns:
-        list[Union[str, ImageContent]]: List of outputs from the executed cell
-    """
-    async def _insert_execute():
-        kernel = __ensure_kernel_alive()
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-            total_cells = len(ydoc._ycells)
-            
-            actual_index = cell_index if cell_index != -1 else total_cells
-                
-            if actual_index < 0 or actual_index > total_cells:
-                raise ValueError(
-                    f"Cell index {cell_index} is out of range. Notebook has {total_cells} cells. Use -1 to append at end."
-                )
-            
-            if actual_index == total_cells:
-                notebook.add_code_cell(cell_source)
-            else:
-                notebook.insert_code_cell(actual_index, cell_source)
-                
-            notebook.execute_cell(actual_index, kernel)
-
-            ydoc = notebook._doc
-            outputs = ydoc._ycells[actual_index]["outputs"]
-            return safe_extract_outputs(outputs)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Connect to Jupyter Server",
+        destructiveHint=True,
+    ),
+)
+async def connect_to_jupyter(
+    jupyter_url: Annotated[str, Field(description="Jupyter server URL to connect to (e.g., 'http://localhost:8888')")],
+    jupyter_token: Annotated[Optional[str], Field(description="Jupyter server authentication token")] = None,
+    provider: Annotated[str, Field(description="Provider type")] = "jupyter",
+) -> Annotated[str, Field(description="Connection status message")]:
+    """Connect to a Jupyter server dynamically with URL and token.
     
-    return await __safe_notebook_operation(_insert_execute)
-
-
-@mcp.tool()
-async def overwrite_cell_source(cell_index: int, cell_source: str) -> str:
-    """Overwrite the source of an existing cell.
-       Note this does not execute the modified cell by itself.
-
-    Args:
-        cell_index: Index of the cell to overwrite (0-based)
-        cell_source: New cell source - must match existing cell type
-
-    Returns:
-        str: Success message with diff showing changes made
-    """
-    async def _overwrite_cell():
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-            
-            if cell_index < 0 or cell_index >= len(ydoc._ycells):
-                raise ValueError(
-                    f"Cell index {cell_index} is out of range. Notebook has {len(ydoc._ycells)} cells."
-                )
-            
-            # Get original cell content
-            old_source_raw = ydoc._ycells[cell_index].get("source", "")
-            
-            # Convert source to string if it's a list (which is common in notebooks)
-            if isinstance(old_source_raw, list):
-                old_source = "".join(old_source_raw)
-            else:
-                old_source = str(old_source_raw)
-            
-            # Set new cell content
-            notebook.set_cell_source(cell_index, cell_source)
-            
-            # Generate diff
-            old_lines = old_source.splitlines(keepends=False)
-            new_lines = cell_source.splitlines(keepends=False)
-            
-            diff_lines = list(difflib.unified_diff(
-                old_lines, 
-                new_lines, 
-                lineterm='',
-                n=3  # Number of context lines
-            ))
-            
-            # Remove the first 3 lines (file headers) from unified_diff output
-            if len(diff_lines) > 3:
-                diff_content = '\n'.join(diff_lines[3:])
-            else:
-                diff_content = "no changes detected"
-            
-            if not diff_content.strip():
-                return f"Cell {cell_index} overwritten successfully - no changes detected"
-            
-            return f"Cell {cell_index} overwritten successfully!\n\n```diff\n{diff_content}\n```"
+    This tool allows you to connect to different Jupyter servers without needing to 
+    restart the MCP server or modify configuration files. Particularly useful when:
+    - Working with multiple Jupyter servers with different ports/tokens
+    - Jupyter server token changes dynamically
+    - Need to switch between different Jupyter instances
     
-    return await __safe_notebook_operation(_overwrite_cell)
-
-@mcp.tool()
-async def execute_cell_with_progress(cell_index: int, timeout_seconds: int = 300) -> list[Union[str, ImageContent]]:
-    """Execute a specific cell with timeout and progress monitoring.
-    Args:
-        cell_index: Index of the cell to execute (0-based)
-        timeout_seconds: Maximum time to wait for execution (default: 300s)
-    Returns:
-        list[Union[str, ImageContent]]: List of outputs from the executed cell
+    Example usage:
+    - "Connect to http://localhost:8888 with token abc123"
+    - "Connect to http://localhost:8889 without authentication"
     """
-    async def _execute():
-        kernel = __ensure_kernel_alive()
-        await __wait_for_kernel_idle(kernel, max_wait_seconds=30)
+    return await safe_notebook_operation(
+        lambda: ConnectJupyterTool().execute(
+            mode=server_context.mode,
+            jupyter_url=jupyter_url,
+            jupyter_token=jupyter_token,
+            provider=provider,
+        )
+    )
+
+###############################################################################
+# Prompt
+
+@mcp.prompt()
+async def jupyter_cite(
+    prompt: Annotated[str, Field(description="User prompt for the cited cells")],
+    cell_indices: Annotated[str, Field(description="Cell indices to cite (0-based),supporting flexible range format, e.g., '0,1,2', '0-2' or '0-2,4'")],
+    notebook_name: Annotated[str, Field(description="Name of the notebook to cite cells from, default (empty) to current activated notebook")] = "",
+):
+    """
+    Like @ or # in Coding IDE or CLI, cite specific cells from specified notebook and insert them into the prompt.
+    """
+    return await safe_notebook_operation(
+        lambda: JupyterCitePrompt().execute(
+            mode=server_context.mode,
+            server_client=server_context.server_client,
+            contents_manager=server_context.contents_manager,
+            notebook_manager=notebook_manager,
+            cell_indices=cell_indices,
+            notebook_name=notebook_name,
+            prompt=prompt,
+        )
+    )
+
+###############################################################################
+# Helper Functions for Extension.
+
+
+async def get_registered_tools():
+    """
+    Get list of all registered MCP tools with their metadata.
+    
+    This function is used by the Jupyter extension to dynamically expose
+    the tool registry without hardcoding tool names and parameters.
+    
+    For JUPYTER_SERVER mode, it queries the jupyter-mcp-tools extension.
+    For MCP_SERVER mode, it uses the local FastMCP registry.
+    
+    Returns:
+        list: List of tool dictionaries with name, description, and inputSchema
+    """
+    context = ServerContext.get_instance()
+    mode = context._mode
+    
+    # For JUPYTER_SERVER mode, expose BOTH FastMCP tools AND jupyter-mcp-tools (when enabled)
+    if mode == ServerMode.JUPYTER_SERVER:
+        all_tools = []
+        jupyter_tool_names = set()
         
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-
-            if cell_index < 0 or cell_index >= len(ydoc._ycells):
-                raise ValueError(
-                    f"Cell index {cell_index} is out of range. Notebook has {len(ydoc._ycells)} cells."
-                )
-
-            logger.info(f"Starting execution of cell {cell_index} with {timeout_seconds}s timeout")
+        # Check if JupyterLab mode is enabled before loading jupyter-mcp-tools
+        if server_context.is_jupyterlab_mode():
+            logger.info("JupyterLab mode enabled, loading selected jupyter-mcp-tools")
             
+            # Get tools from jupyter-mcp-tools extension with caching
             try:
-                # Use the corrected timeout function
-                await __execute_cell_with_forced_sync(notebook, cell_index, kernel, timeout_seconds)
-
-                # Get final outputs
-                ydoc = notebook._doc
-                outputs = ydoc._ycells[cell_index]["outputs"]
-                result = safe_extract_outputs(outputs)
+                from jupyter_mcp_tools import get_tools
+                from jupyter_mcp_server.tool_cache import get_tool_cache
                 
-                logger.info(f"Cell {cell_index} completed successfully with {len(result)} outputs")
-                return result
+                # Get the base_url and token from server context
+                # In JUPYTER_SERVER mode, we should use the actual serverapp URL, not hardcoded localhost
+                if server_context.serverapp is not None:
+                    # Use the actual Jupyter server connection URL
+                    base_url = server_context.serverapp.connection_url
+                    token = server_context.serverapp.token
+                    logger.info(f"Using Jupyter ServerApp connection URL: {base_url}")
+                else:
+                    # Fallback to configuration (for remote scenarios)
+                    config = get_config()
+                    base_url = config.runtime_url if config.runtime_url else "http://localhost:8888"
+                    token = config.runtime_token
+                    logger.info(f"Using config runtime URL: {base_url}")
                 
-            except asyncio.TimeoutError as e:
-                logger.error(f"Cell {cell_index} execution timed out: {e}")
+                logger.info(f"Querying jupyter-mcp-tools at {base_url}")
+                
+                # Define specific tools we want to load from jupyter-mcp-tools
+                # (https://github.com/datalayer/jupyter-mcp-tools)
+                # jupyter-mcp-tools exposes JupyterLab commands as MCP tools.
+                # Only tools listed here will be available to MCP clients.
+                # To add new tools, also update the list in handlers.py and
+                # see docs/docs/reference/tools-additional/index.mdx for documentation.
+                config = get_config()
+                allowed_jupyter_mcp_tools = config.get_allowed_jupyter_mcp_tools()
+                
+                # Try querying with caching to avoid expensive repeated calls
                 try:
-                    if kernel and hasattr(kernel, 'interrupt'):
-                        kernel.interrupt()
-                        logger.info("Sent interrupt signal to kernel")
-                except Exception as interrupt_err:
-                    logger.error(f"Failed to interrupt kernel: {interrupt_err}")
+                    search_query = ",".join(allowed_jupyter_mcp_tools)
+                    logger.info(f"Searching jupyter-mcp-tools with query: '{search_query}' (allowed_tools: {allowed_jupyter_mcp_tools})")
+                    
+                    # Use cached get_tools to avoid expensive repeated calls
+                    tool_cache = get_tool_cache()
+                    tools_data = await tool_cache.get_tools(
+                        base_url=base_url,
+                        token=token,
+                        query=search_query,
+                        enabled_only=False,
+                        fetch_func=get_tools  # Pass the actual get_tools function for cache misses
+                    )
+                    logger.info(f"Query returned {len(tools_data)} tools (from cache or fresh)")
+                    
+                    # Use the tools directly since query should return only what we want
+                    for tool in tools_data:
+                        logger.info(f"Found tool: {tool.get('id', '')}")
+                    
+                except Exception as e:
+                    logger.warning(f"Failed to load jupyter-mcp-tools: {e}")
+                    tools_data = []
                 
-                # Return partial outputs if available
-                try:
-                    outputs = ydoc._ycells[cell_index].get("outputs", [])
-                    partial_outputs = safe_extract_outputs(outputs)
-                    partial_outputs.append(f"[TIMEOUT ERROR: Execution exceeded {timeout_seconds} seconds]")
-                    return partial_outputs
-                except Exception:
-                    pass
+                logger.info(f"Successfully loaded {len(tools_data)} specific jupyter-mcp-tools")
                 
-                return [f"[TIMEOUT ERROR: Cell execution exceeded {timeout_seconds} seconds and was interrupted]"]
+                logger.info(f"Retrieved {len(tools_data)} tools from jupyter-mcp-tools extension")
+                
+                # Convert jupyter-mcp-tools format to MCP format
+                for tool_data in tools_data:
+                    tool_name = tool_data.get('id', '')
+                    jupyter_tool_names.add(tool_name)
+                    
+                    # Only include MCP protocol fields (exclude internal fields like commandId)
+                    tool_dict = {
+                        "name": tool_name,
+                        "description": tool_data.get('caption', tool_data.get('label', '')),
+                    }
+                    
+                    # Convert parameters to inputSchema
+                    # The parameters field contains the JSON Schema for the tool's arguments
+                    params = tool_data.get('parameters', {})
+                    if params and isinstance(params, dict) and params.get('properties'):
+                        # Tool has parameters - use them as inputSchema
+                        tool_dict["inputSchema"] = params
+                        tool_dict["parameters"] = list(params['properties'].keys())
+                        logger.debug(f"Tool {tool_dict['name']} has parameters: {tool_dict['parameters']}")
+                    else:
+                        # Tool has no parameters - use empty schema
+                        tool_dict["parameters"] = []
+                        tool_dict["inputSchema"] = {
+                            "type": "object",
+                            "properties": {},
+                            "description": tool_data.get('usage', '')
+                        }
+                    
+                    all_tools.append(tool_dict)
+                
+                logger.info(f"Converted {len(all_tools)} tool(s) from jupyter-mcp-tools with parameter schemas")
                 
             except Exception as e:
-                logger.error(f"Error executing cell {cell_index}: {e}")
-                raise
-    
-    return await __safe_notebook_operation(_execute, max_retries=1)
-
-# Simpler real-time monitoring without forced sync
-@mcp.tool()
-async def execute_cell_simple_timeout(cell_index: int, timeout_seconds: int = 300) -> list[Union[str, ImageContent]]:
-    """Execute a cell with simple timeout (no forced real-time sync). To be used for short-running cells.
-    This won't force real-time updates but will work reliably.
-    """
-    async def _execute():
-        kernel = __ensure_kernel_alive()
-        await __wait_for_kernel_idle(kernel, max_wait_seconds=30)
+                logger.error(f"Error querying jupyter-mcp-tools extension: {e}", exc_info=True)
+                # Continue to add FastMCP tools even if jupyter-mcp-tools fails
+        else:
+            logger.info("JupyterLab mode disabled, skipping jupyter-mcp-tools integration")
         
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-            if cell_index < 0 or cell_index >= len(ydoc._ycells):
-                raise ValueError(f"Cell index {cell_index} is out of range.")
-
-            logger.info(f"Starting execution of cell {cell_index} with {timeout_seconds}s timeout")
+        # Second, add FastMCP tools
+        try:
+            tools_list = await mcp.list_tools()
+            logger.info(f"Retrieved {len(tools_list)} tools from FastMCP registry")
             
-            # Simple execution with timeout
-            execution_task = asyncio.create_task(
-                asyncio.to_thread(notebook.execute_cell, cell_index, kernel)
-            )
-            
-            try:
-                await asyncio.wait_for(execution_task, timeout=timeout_seconds)
-            except asyncio.TimeoutError:
-                execution_task.cancel()
-                if kernel and hasattr(kernel, 'interrupt'):
-                    kernel.interrupt()
-                return [f"[TIMEOUT ERROR: Cell execution exceeded {timeout_seconds} seconds]"]
-
-            # Get final outputs
-            outputs = ydoc._ycells[cell_index]["outputs"]
-            result = safe_extract_outputs(outputs)
-            
-            logger.info(f"Cell {cell_index} completed successfully")
-            return result
-    
-    return await __safe_notebook_operation(_execute, max_retries=1)
-
-
-@mcp.tool()
-async def execute_cell_streaming(cell_index: int, timeout_seconds: int = 300, progress_interval: int = 5) -> list[Union[str, ImageContent]]:
-    """Execute cell with streaming progress updates. To be used for long-running cells.
-    Args:
-        cell_index: Index of the cell to execute (0-based)
-        timeout_seconds: Maximum time to wait for execution (default: 300s)  
-        progress_interval: Seconds between progress updates (default: 5s)
-    Returns:
-        list[Union[str, ImageContent]]: List of outputs including progress updates
-    """
-    async def _execute_streaming():
-        kernel = __ensure_kernel_alive()
-        await __wait_for_kernel_idle(kernel, max_wait_seconds=30)
-        
-        outputs_log = []
-        
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-            if cell_index < 0 or cell_index >= len(ydoc._ycells):
-                raise ValueError(f"Cell index {cell_index} is out of range.")
-
-            # Start execution in background
-            execution_task = asyncio.create_task(
-                asyncio.to_thread(notebook.execute_cell, cell_index, kernel)
-            )
-            
-            start_time = time.time()
-            last_output_count = 0
-            
-            # Monitor progress
-            while not execution_task.done():
-                elapsed = time.time() - start_time
-                
-                # Check timeout
-                if elapsed > timeout_seconds:
-                    execution_task.cancel()
-                    outputs_log.append(f"[TIMEOUT at {elapsed:.1f}s: Cancelling execution]")
-                    try:
-                        kernel.interrupt()
-                        outputs_log.append("[Sent interrupt signal to kernel]")
-                    except Exception:
-                        pass
-                    break
-                
-                # Check for new outputs
-                try:
-                    current_outputs = ydoc._ycells[cell_index].get("outputs", [])
-                    if len(current_outputs) > last_output_count:
-                        new_outputs = current_outputs[last_output_count:]
-                        for output in new_outputs:
-                            extracted = extract_output(output)
-                            if extracted.strip():
-                                outputs_log.append(f"[{elapsed:.1f}s] {extracted}")
-                        last_output_count = len(current_outputs)
-                
-                except Exception as e:
-                    outputs_log.append(f"[{elapsed:.1f}s] Error checking outputs: {e}")
-                
-                # Progress update
-                if int(elapsed) % progress_interval == 0 and elapsed > 0:
-                    outputs_log.append(f"[PROGRESS: {elapsed:.1f}s elapsed, {last_output_count} outputs so far]")
-                
-                await asyncio.sleep(1)
-            
-            # Get final result
-            if not execution_task.cancelled():
-                try:
-                    await execution_task
-                    final_outputs = ydoc._ycells[cell_index].get("outputs", [])
-                    outputs_log.append(f"[COMPLETED in {time.time() - start_time:.1f}s]")
+            for tool in tools_list:
+                logger.info(f"Processing tool: {tool.name}, mode: {mode}")
+                # Skip connect_to_jupyter tool when running as Jupyter extension
+                # since it doesn't make sense to connect to a different server
+                # when already running inside Jupyter
+                if tool.name == "connect_to_jupyter":
+                    logger.info("Skipping connect_to_jupyter tool in JUPYTER_SERVER mode")
+                    continue
                     
-                    # Add any final outputs not captured during monitoring
-                    if len(final_outputs) > last_output_count:
-                        remaining = final_outputs[last_output_count:]
-                        for output in remaining:
-                            extracted = extract_output(output)
-                            if extracted.strip():
-                                outputs_log.append(extracted)
-                                
-                except Exception as e:
-                    outputs_log.append(f"[ERROR: {e}]")
-            
-            return outputs_log if outputs_log else ["[No output generated]"]
-    
-    return await __safe_notebook_operation(_execute_streaming, max_retries=1)
-
-@mcp.tool()
-async def read_all_cells() -> list[dict[str, Union[str, int, list[Union[str, ImageContent]]]]]:
-    """Read all cells from the Jupyter notebook.
-    Returns:
-        list[dict]: List of cell information including index, type, source,
-                    and outputs (for code cells)
-    """
-    async def _read_all():
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-            cells = []
-
-            for i, cell in enumerate(ydoc._ycells):
-                cells.append(CellInfo.from_cell(i, cell).model_dump(exclude_none=True))
-            return cells
-    
-    return await __safe_notebook_operation(_read_all)
-
-
-@mcp.tool()
-async def list_cell() -> str:
-    """List the basic information of all cells in the notebook.
-    
-    Returns a formatted table showing the index, type, execution count (for code cells),
-    and first line of each cell. This provides a quick overview of the notebook structure
-    and is useful for locating specific cells for operations like delete or insert.
-    
-    Returns:
-        str: Formatted table with cell information (Index, Type, Count, First Line)
-    """
-    async def _list_cells():
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-            return format_cell_list(ydoc._ycells)
-    
-    return await __safe_notebook_operation(_list_cells)
-
-
-@mcp.tool()
-async def read_cell(cell_index: int) -> dict[str, Union[str, int, list[Union[str, ImageContent]]]]:
-    """Read a specific cell from the Jupyter notebook.
-    Args:
-        cell_index: Index of the cell to read (0-based)
-    Returns:
-        dict: Cell information including index, type, source, and outputs (for code cells)
-    """
-    async def _read_cell():
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-
-            if cell_index < 0 or cell_index >= len(ydoc._ycells):
-                raise ValueError(
-                    f"Cell index {cell_index} is out of range. Notebook has {len(ydoc._ycells)} cells."
-                )
-
-            cell = ydoc._ycells[cell_index]
-            return CellInfo.from_cell(cell_index=cell_index, cell=cell).model_dump(exclude_none=True)
-    
-    return await __safe_notebook_operation(_read_cell)
-
-@mcp.tool()
-async def delete_cell(cell_index: int) -> str:
-    """Delete a specific cell from the Jupyter notebook.
-    Args:
-        cell_index: Index of the cell to delete (0-based)
-    Returns:
-        str: Success message
-    """
-    async def _delete_cell():
-        async with notebook_manager.get_current_connection() as notebook:
-            ydoc = notebook._doc
-
-            if cell_index < 0 or cell_index >= len(ydoc._ycells):
-                raise ValueError(
-                    f"Cell index {cell_index} is out of range. Notebook has {len(ydoc._ycells)} cells."
-                )
-
-            cell_type = ydoc._ycells[cell_index].get("cell_type", "unknown")
-
-            # Delete the cell
-            del ydoc._ycells[cell_index]
-
-            return f"Cell {cell_index} ({cell_type}) deleted successfully."
-    
-    return await __safe_notebook_operation(_delete_cell)
-
-
-@mcp.tool()
-async def execute_ipython(code: str, timeout: int = 60) -> list[Union[str, ImageContent]]:
-    """Execute IPython code directly in the kernel on the current active notebook.
-    
-    This powerful tool supports:
-    1. Magic commands (e.g., %timeit, %who, %load, %run, %matplotlib)
-    2. Shell commands (e.g., !pip install, !ls, !cat)
-    3. Python code (e.g., print(df.head()), df.info())
-    
-    Use cases:
-    - Performance profiling and debugging
-    - Environment exploration and package management
-    - Variable inspection and data analysis
-    - File system operations on Jupyter server
-    - Temporary calculations and quick tests
-
-    Args:
-        code: IPython code to execute (supports magic commands, shell commands with !, and Python code)
-        timeout: Execution timeout in seconds (default: 60s)
-    Returns:
-        List of outputs from the executed code
-    """
-    async def _execute_ipython():
-        # Get current notebook name and kernel
-        current_notebook = notebook_manager.get_current_notebook() or "default"
-        kernel = notebook_manager.get_kernel(current_notebook)
-        
-        if not kernel:
-            # Ensure kernel is alive
-            kernel = __ensure_kernel_alive()
-        
-        # Wait for kernel to be idle before executing
-        await __wait_for_kernel_idle(kernel, max_wait_seconds=30)
-        
-        logger.info(f"Executing IPython code with timeout {timeout}s: {code[:100]}...")
-        
-        try:
-            # Execute code directly with kernel
-            execution_task = asyncio.create_task(
-                asyncio.to_thread(kernel.execute, code)
-            )
-            
-            # Wait for execution with timeout
-            try:
-                outputs = await asyncio.wait_for(execution_task, timeout=timeout)
-            except asyncio.TimeoutError:
-                execution_task.cancel()
-                try:
-                    if kernel and hasattr(kernel, 'interrupt'):
-                        kernel.interrupt()
-                        logger.info("Sent interrupt signal to kernel due to timeout")
-                except Exception as interrupt_err:
-                    logger.error(f"Failed to interrupt kernel: {interrupt_err}")
+                # Add FastMCP tool
+                tool_dict = {
+                    "name": tool.name,
+                    "description": tool.description,
+                }
                 
-                return [f"[TIMEOUT ERROR: IPython execution exceeded {timeout} seconds and was interrupted]"]
+                # Extract parameter names from inputSchema
+                if hasattr(tool, 'inputSchema') and tool.inputSchema:
+                    input_schema = tool.inputSchema
+                    if 'properties' in input_schema:
+                        tool_dict["parameters"] = list(input_schema['properties'].keys())
+                    else:
+                        tool_dict["parameters"] = []
+                    
+                    # Include full inputSchema for MCP protocol compatibility
+                    tool_dict["inputSchema"] = input_schema
+                else:
+                    tool_dict["parameters"] = []
+                
+                all_tools.append(tool_dict)
             
-            # Process and extract outputs
-            if outputs:
-                result = safe_extract_outputs(outputs['outputs'])
-                logger.info(f"IPython execution completed successfully with {len(result)} outputs")
-                return result
+            logger.info(f"Added {len(all_tools) - len(jupyter_tool_names)} FastMCP tool(s), total: {len(all_tools)}")
+            
+        except Exception as e:
+            logger.error(f"Error retrieving FastMCP tools: {e}", exc_info=True)
+        
+        return all_tools
+    
+    # For MCP_SERVER mode, use local FastMCP registry
+    # Use FastMCP's list_tools method which returns Tool objects
+    tools_list = await mcp.list_tools()
+    
+    tools = []
+    for tool in tools_list:
+        tool_dict = {
+            "name": tool.name,
+            "description": tool.description,
+        }
+        
+        # Extract parameter names from inputSchema
+        if hasattr(tool, 'inputSchema') and tool.inputSchema:
+            input_schema = tool.inputSchema
+            if 'properties' in input_schema:
+                tool_dict["parameters"] = list(input_schema['properties'].keys())
             else:
-                return ["[No output generated]"]
-                
-        except Exception as e:
-            logger.error(f"Error executing IPython code: {e}")
-            return [f"[ERROR: {str(e)}]"]
+                tool_dict["parameters"] = []
+            
+            # Include full inputSchema for MCP protocol compatibility
+            tool_dict["inputSchema"] = input_schema
+        else:
+            tool_dict["parameters"] = []
+        
+        # Include full outputSchema for MCP protocol compatibility
+        if hasattr(tool, 'outputSchema') and tool.outputSchema:
+            tool_dict["outputSchema"] = tool.outputSchema
+        else:
+            tool_dict["outputSchema"] = []
+        
+        tools.append(tool_dict)
     
-    return await __safe_notebook_operation(_execute_ipython, max_retries=1)
-
-
-###############################################################################
-# Commands.
-
-
-@click.group()
-def server():
-    """Manages Jupyter MCP Server."""
-    pass
-
-
-@server.command("connect")
-@click.option(
-    "--provider",
-    envvar="PROVIDER",
-    type=click.Choice(["jupyter", "datalayer"]),
-    default="jupyter",
-    help="The provider to use for the document and runtime. Defaults to 'jupyter'.",
-)
-@click.option(
-    "--runtime-url",
-    envvar="RUNTIME_URL",
-    type=click.STRING,
-    default="http://localhost:8888",
-    help="The runtime URL to use. For the jupyter provider, this is the Jupyter server URL. For the datalayer provider, this is the Datalayer runtime URL.",
-)
-@click.option(
-    "--runtime-id",
-    envvar="RUNTIME_ID",
-    type=click.STRING,
-    default=None,
-    help="The kernel ID to use. If not provided, a new kernel should be started.",
-)
-@click.option(
-    "--runtime-token",
-    envvar="RUNTIME_TOKEN",
-    type=click.STRING,
-    default=None,
-    help="The runtime token to use for authentication with the provider.  For the jupyter provider, this is the jupyter token. For the datalayer provider, this is the datalayer token. If not provided, the provider should accept anonymous requests.",
-)
-@click.option(
-    "--document-url",
-    envvar="DOCUMENT_URL",
-    type=click.STRING,
-    default="http://localhost:8888",
-    help="The document URL to use. For the jupyter provider, this is the Jupyter server URL. For the datalayer provider, this is the Datalayer document URL.",
-)
-@click.option(
-    "--document-id",
-    envvar="DOCUMENT_ID",
-    type=click.STRING,
-    default="notebook.ipynb",
-    help="The document id to use. For the jupyter provider, this is the notebook path. For the datalayer provider, this is the notebook path.",
-)
-@click.option(
-    "--document-token",
-    envvar="DOCUMENT_TOKEN",
-    type=click.STRING,
-    default=None,
-    help="The document token to use for authentication with the provider. For the jupyter provider, this is the jupyter token. For the datalayer provider, this is the datalayer token. If not provided, the provider should accept anonymous requests.",
-)
-@click.option(
-    "--jupyter-mcp-server-url",
-    envvar="JUPYTER_MCP_SERVER_URL",
-    type=click.STRING,
-    default="http://localhost:4040",
-    help="The URL of the Jupyter MCP Server to connect to. Defaults to 'http://localhost:4040'.",
-)
-def connect_command(
-    jupyter_mcp_server_url: str,
-    runtime_url: str,
-    runtime_id: str,
-    runtime_token: str,
-    document_url: str,
-    document_id: str,
-    document_token: str,
-    provider: str,
-):
-    """Command to connect a Jupyter MCP Server to a document and a runtime."""
-
-    # Set configuration using the singleton
-    set_config(
-        provider=provider,
-        runtime_url=runtime_url,
-        runtime_id=runtime_id,
-        runtime_token=runtime_token,
-        document_url=document_url,
-        document_id=document_id,
-        document_token=document_token
-    )
-
-    config = get_config()
-    
-    document_runtime = DocumentRuntime(
-        provider=config.provider,
-        runtime_url=config.runtime_url,
-        runtime_id=config.runtime_id,
-        runtime_token=config.runtime_token,
-        document_url=config.document_url,
-        document_id=config.document_id,
-        document_token=config.document_token,
-    )
-
-    r = httpx.put(
-        f"{jupyter_mcp_server_url}/api/connect",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        content=document_runtime.model_dump_json(),
-    )
-    r.raise_for_status()
-
-
-@server.command("stop")
-@click.option(
-    "--jupyter-mcp-server-url",
-    envvar="JUPYTER_MCP_SERVER_URL",
-    type=click.STRING,
-    default="http://localhost:4040",
-    help="The URL of the Jupyter MCP Server to stop. Defaults to 'http://localhost:4040'.",
-)
-def stop_command(jupyter_mcp_server_url: str):
-    r = httpx.delete(
-        f"{jupyter_mcp_server_url}/api/stop",
-    )
-    r.raise_for_status()
-
-
-@server.command("start")
-@click.option(
-    "--transport",
-    envvar="TRANSPORT",
-    type=click.Choice(["stdio", "streamable-http"]),
-    default="stdio",
-    help="The transport to use for the MCP server. Defaults to 'stdio'.",
-)
-@click.option(
-    "--provider",
-    envvar="PROVIDER",
-    type=click.Choice(["jupyter", "datalayer"]),
-    default="jupyter",
-    help="The provider to use for the document and runtime. Defaults to 'jupyter'.",
-)
-@click.option(
-    "--runtime-url",
-    envvar="RUNTIME_URL",
-    type=click.STRING,
-    default="http://localhost:8888",
-    help="The runtime URL to use. For the jupyter provider, this is the Jupyter server URL. For the datalayer provider, this is the Datalayer runtime URL.",
-)
-@click.option(
-    "--start-new-runtime",
-    envvar="START_NEW_RUNTIME",
-    type=click.BOOL,
-    default=True,
-    help="Start a new runtime or use an existing one.",
-)
-@click.option(
-    "--runtime-id",
-    envvar="RUNTIME_ID",
-    type=click.STRING,
-    default=None,
-    help="The kernel ID to use. If not provided, a new kernel should be started.",
-)
-@click.option(
-    "--runtime-token",
-    envvar="RUNTIME_TOKEN",
-    type=click.STRING,
-    default=None,
-    help="The runtime token to use for authentication with the provider. If not provided, the provider should accept anonymous requests.",
-)
-@click.option(
-    "--document-url",
-    envvar="DOCUMENT_URL",
-    type=click.STRING,
-    default="http://localhost:8888",
-    help="The document URL to use. For the jupyter provider, this is the Jupyter server URL. For the datalayer provider, this is the Datalayer document URL.",
-)
-@click.option(
-    "--document-id",
-    envvar="DOCUMENT_ID",
-    type=click.STRING,
-    default="notebook.ipynb",
-    help="The document id to use. For the jupyter provider, this is the notebook path. For the datalayer provider, this is the notebook path.",
-)
-@click.option(
-    "--document-token",
-    envvar="DOCUMENT_TOKEN",
-    type=click.STRING,
-    default=None,
-    help="The document token to use for authentication with the provider. If not provided, the provider should accept anonymous requests.",
-)
-@click.option(
-    "--port",
-    envvar="PORT",
-    type=click.INT,
-    default=4040,
-    help="The port to use for the Streamable HTTP transport. Ignored for stdio transport.",
-)
-def start_command(
-    transport: str,
-    start_new_runtime: bool,
-    runtime_url: str,
-    runtime_id: str,
-    runtime_token: str,
-    document_url: str,
-    document_id: str,
-    document_token: str,
-    port: int,
-    provider: str,
-):
-    """Start the Jupyter MCP server with a transport."""
-
-    # Set configuration using the singleton
-    config = set_config(
-        transport=transport,
-        provider=provider,
-        runtime_url=runtime_url,
-        start_new_runtime=start_new_runtime,
-        runtime_id=runtime_id,
-        runtime_token=runtime_token,
-        document_url=document_url,
-        document_id=document_id,
-        document_token=document_token,
-        port=port
-    )
-
-    if config.start_new_runtime or config.runtime_id:
-        try:
-            __start_kernel()
-        except Exception as e:
-            logger.error(f"Failed to start kernel on startup: {e}")
-
-    logger.info(f"Starting Jupyter MCP Server with transport: {transport}")
-
-    if transport == "stdio":
-        mcp.run(transport="stdio")
-    elif transport == "streamable-http":
-        uvicorn.run(mcp.streamable_http_app, host="0.0.0.0", port=port)  # noqa: S104
-    else:
-        raise Exception("Transport should be `stdio` or `streamable-http`.")
-
-
-###############################################################################
-# Main.
-
-
-if __name__ == "__main__":
-    start_command()
+    return tools

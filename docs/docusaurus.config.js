@@ -1,12 +1,12 @@
 /*
- * Copyright (c) 2023-2024 Datalayer, Inc.
+ * Copyright (c) 2024- Datalayer, Inc.
  *
  * BSD 3-Clause License
  */
 
 /** @type {import('@docusaurus/types').DocusaurusConfig} */
 module.exports = {
-  title: '🪐 ✨ Jupyter MCP Server documentation',
+  title: '🪐 🔧 Jupyter MCP Server documentation',
   tagline: 'Tansform your Notebooks into an interactive, AI-powered workspace that adapts to your needs!',
   url: 'https://datalayer.ai',
   baseUrl: '/',
@@ -80,7 +80,7 @@ module.exports = {
           'aria-label': 'YouTube',
         },
         {
-          href: 'https://datalayer.io',
+          href: 'https://datalayer.ai',
           position: 'right',
           className: 'header-datalayer-io-link',
           'aria-label': 'Datalayer',
@@ -103,12 +103,16 @@ module.exports = {
           title: 'Community',
           items: [
             {
+              label: 'Discord',
+              href: 'https://discord.gg/YQFwvmSSuR',
+            },
+            {
               label: 'GitHub',
               href: 'https://github.com/datalayer',
             },
             {
               label: 'Bluesky',
-              href: 'https://assets.datalayer.tech/logos-social-grey/youtube.svg',
+              href: 'https://bsky.app/profile/datalayer.ai',
             },
             {
               label: 'LinkedIn',
@@ -125,15 +129,15 @@ module.exports = {
             },
             {
               label: 'Datalayer Docs',
-              href: 'https://docs.datalayer.ai',
-            },
-            {
-              label: 'Datalayer Blog',
-              href: 'https://datalayer.blog',
+              href: 'https://docs.datalayer.app',
             },
             {
               label: 'Datalayer Guide',
               href: 'https://datalayer.guide',
+            },
+            {
+              label: 'Datalayer Blog',
+              href: 'https://datalayer.blog',
             },
           ],
         },

@@ -5,37 +5,23 @@ hide_table_of_contents: false
 slug: /
 ---
 
-# Overview
-
-:::warning
-
-🚨 **BREAKING CHANGE**
-Since version `0.6.0`, the configuration has changed.
-Read more in the [Release Notes.](/releases)
-
-:::
+# About Jupyter MCP Server
 
 **Jupyter MCP Server** is a [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server implementation that enables **real-time** interaction with 📓 Jupyter Notebooks, allowing AI to edit, document and execute code for data analysis, visualization etc.
-
-Compatible with any Jupyter deployment (local, JupyterHub, ...) and with [Datalayer](https://datalayer.ai) hosted Notebooks. [Open an issue](https://github.com/datalayer/jupyter-mcp-server/issues) to discuss adding your solution as provider.
-
-Key features include:
+It is compatible with any [Jupyter](https://jupyter.org) deployment (local, JupyterHub, ...) and with [Datalayer](https://datalayer.ai) hosted Notebooks. Key features include:
 
 - ⚡ **Real-time control:** Instantly view notebook changes as they happen.
 - 🔁 **Smart execution:** Automatically adjusts when a cell run fails thanks to cell output feedback.
 - 🧠 **Context-aware:** Understands the entire notebook context for more relevant interactions.
 - 📊 **Multimodal support:** Support different output types, including images, plots, and text.
+- 📁 **Multi-notebook support:** Seamlessly switch between multiple notebooks.
+- 🎛️ **JupyterLab integration:** Enhanced UI integration like automatic notebook opening.
 - 🤝 **MCP-compatible:** Works with any MCP client, such as [Claude Desktop](/clients/claude_desktop), [Cursor](/clients/cursor), [Cline](/clients/cline), [Windsurf](/clients/windsurf) and more.
 
-To use Jupyter MCP Server, you first need to decide which setup fits your needs:
-- ***Editor***: Do you want to interact with notebooks in Jupyter or with Datalayer hosted Notebooks?
-- ***MCP Transport***: Do you want to set up the MCP Server using standard input/output (STDIO) transport or streamable HTTP transport?
+<div style={{textAlign: 'center', margin: '2rem 0'}}>
+  <a href="./getting_started" className="button button--primary button--lg">
+    Getting Started
+  </a>
+</div>
 
-Navigate to the relevant section in the [Deployment](./deployment) page to get started based on your needs.
-
-Looking for blog posts, videos or other resources related to Jupyter MCP Server?  <br />
-👉 Check out the [Resources](./resources) section.
-
-🧰 Dive into the [Tools section](./tools) to understand the tools powering the server.
-
-![Jupyter MCP Server Demo](https://assets.datalayer.tech/jupyter-mcp/mcp-demo-multimodal.gif)
+![Jupyter MCP Server Demo](https://images.datalayer.io/products/jupyter-mcp-server/mcp-demo-multimodal.gif)

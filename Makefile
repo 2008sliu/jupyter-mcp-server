@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2024 Datalayer, Inc.
+# Copyright (c) 2024- Datalayer, Inc.
 #
 # BSD 3-Clause License
 
@@ -8,7 +8,7 @@ SHELL=/bin/bash
 
 .PHONY: clean build
 
-VERSION = 0.13.0
+VERSION = 0.2
 
 default: all ## default target is all
 
@@ -23,7 +23,25 @@ install:
 dev:
 	pip install ".[test,lint,typing]"
 
-test: ## run the integration tests
+test: ## run the unit tests
+	git checkout ./dev/content && \
+	TEST_MCP_SERVER=true \
+	TEST_JUPYTER_SERVER=true \
+	pytest
+
+test-mcp-server: ## run the unit tests for mcp server
+	git checkout ./dev/content && \
+	TEST_MCP_SERVER=true \
+	TEST_JUPYTER_SERVER=false \
+	pytest
+
+test-jupyter-server: ## run the unit tests for jupyter server
+	git checkout ./dev/content && \
+	TEST_MCP_SERVER=false \
+	TEST_JUPYTER_SERVER=true \
+	pytest
+
+test-integration: ## run the integration tests
 	hatch test
 
 build:
@@ -41,12 +59,9 @@ build-docker: ## build the docker image
 
 start-docker: ## start the jupyter mcp server in docker
 	docker run -i --rm \
-	  -e DOCUMENT_URL=http://localhost:8888 \
-	  -e DOCUMENT_ID=notebook.ipynb \
-	  -e DOCUMENT_TOKEN=MY_TOKEN \
-	  -e RUNTIME_URL=http://localhost:8888 \
+	  -e JUPYTER_URL=http://localhost:8888 \
+	  -e JUPYTER_TOKEN=MY_TOKEN \
 	  -e START_NEW_RUNTIME=true \
-	  -e RUNTIME_TOKEN=MY_TOKEN \
 	  --network=host \
 	  datalayer/jupyter-mcp-server:latest
 
@@ -72,15 +87,12 @@ start: ## start the jupyter mcp server with streamable-http transport
 	@exec echo
 	jupyter-mcp-server start \
 	  --transport streamable-http \
-	  --document-url http://localhost:8888 \
-	  --document-id notebook.ipynb \
-	  --document-token MY_TOKEN \
-	  --runtime-url http://localhost:8888 \
+	  --jupyter-url http://localhost:8888 \
+	  --jupyter-token MY_TOKEN \
 	  --start-new-runtime true \
-	  --runtime-token MY_TOKEN \
 	  --port 4040
 
-start-no-runtime: ## start the jupyter mcp server with streamable-http transport and no runtime
+start-empty: ## start the jupyter mcp server with streamable-http transport and no document nor runtime
 	@exec echo
 	@exec echo curl http://localhost:4040/api/healthz
 	@exec echo
@@ -88,17 +100,37 @@ start-no-runtime: ## start the jupyter mcp server with streamable-http transport
 	@exec echo
 	jupyter-mcp-server start \
 	  --transport streamable-http \
-	  --document-url http://localhost:8888 \
-	  --document-id notebook.ipynb \
-	  --document-token MY_TOKEN \
-	  --runtime-url http://localhost:8888 \
+	  --jupyter-url http://localhost:8888 \
+	  --jupyter-token MY_TOKEN \
 	  --start-new-runtime false \
-	  --runtime-token MY_TOKEN \
+	  --port 4040
+
+start-jupyter-server-extension: ## start jupyter server with MCP extension
+	@exec echo
+	@exec echo 🚀 Starting Jupyter Server with MCP Extension
+	@exec echo 📍 Using local serverapp access - document_url=local, runtime_url=local
+	@exec echo
+	@exec echo 🔗 JupyterLab will be available at http://localhost:4040/lab
+	@exec echo 🔗 MCP endpoints will be available at http://localhost:4040/mcp
+	@exec echo
+	@exec echo "Test with: curl http://localhost:4040/mcp/healthz"
+	@exec echo
+	jupyter lab \
+	  --JupyterMCPServerExtensionApp.document_url local \
+	  --JupyterMCPServerExtensionApp.runtime_url local \
+	  --JupyterMCPServerExtensionApp.document_id notebook.ipynb \
+	  --JupyterMCPServerExtensionApp.start_new_runtime True \
+	  --ServerApp.disable_check_xsrf True \
+	  --IdentityProvider.token MY_TOKEN \
+	  --ServerApp.root_dir ./dev/content \
 	  --port 4040
 
 jupyterlab: ## start jupyterlab for the mcp server
 	pip uninstall -y pycrdt datalayer_pycrdt
 	pip install datalayer_pycrdt
+	@exec echo
+	@exec echo curl http://localhost:8888/lab?token=MY_TOKEN
+	@exec echo
 	jupyter lab \
 		--port 8888 \
 		--ip 0.0.0.0 \
